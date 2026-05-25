@@ -1,22 +1,85 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
-from typing import List, Dict, Optional
+from fastapi import APIRouter, Header, HTTPException
+from typing import Dict, Optional
 
 from src.agent import AgentRegistry, AgentStatus
 
 router = APIRouter()
 registry = AgentRegistry()
+LIST_AGENT_ROLES = {"admin", "operator", "viewer"}
+
+
+def _require_workspace_id(workspace_id: Optional[str]) -> str:
+    if workspace_id is None:
+        raise HTTPException(status_code=400, detail="workspace_id is required")
+    workspace_id = workspace_id.strip()
+    if not workspace_id:
+        raise HTTPException(
+            status_code=400,
+            detail="workspace_id must be non-empty",
+        )
+    return workspace_id
+
+
+def _require_workspace_role(workspace_role: Optional[str]) -> str:
+    if workspace_role is None:
+        raise HTTPException(
+            status_code=403,
+            detail="workspace role is required",
+        )
+    workspace_role = workspace_role.strip().lower()
+    if workspace_role not in LIST_AGENT_ROLES:
+        raise HTTPException(
+            status_code=403,
+            detail="workspace role is not allowed",
+        )
+    return workspace_role
+
+
+def list_agents_for_workspace(
+    agent_registry: AgentRegistry,
+    workspace_id: Optional[str],
+    workspace_role: Optional[str],
+    status: Optional[str] = None,
+    group: Optional[str] = None,
+) -> Dict:
+    workspace_id = _require_workspace_id(workspace_id)
+    _require_workspace_role(workspace_role)
+    try:
+        status_filter = AgentStatus(status) if status else None
+        agents = agent_registry.list(
+            status=status_filter,
+            group=group,
+            workspace_id=workspace_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"agents": agents}
 
 
 @router.get("/agents")
-async def list_agents(status: Optional[str] = None, group: Optional[str] = None):
-    status_filter = AgentStatus(status) if status else None
-    return {"agents": registry.list(status=status_filter, group=group)}
+async def list_agents(
+    status: Optional[str] = None,
+    group: Optional[str] = None,
+    workspace_id: Optional[str] = Header(None, alias="X-Workspace-Id"),
+    workspace_role: Optional[str] = Header(None, alias="X-Workspace-Role"),
+):
+    return list_agents_for_workspace(
+        registry,
+        workspace_id,
+        workspace_role,
+        status,
+        group,
+    )
 
 
 @router.post("/agents")
-async def register_agent(name: str, agent_type: str, config: Optional[Dict] = None):
+async def register_agent(
+    name: str,
+    agent_type: str,
+    config: Optional[Dict] = None,
+):
     agent_id = registry.register(name, agent_type, config)
     return {"agent_id": agent_id, "status": "registered"}
 

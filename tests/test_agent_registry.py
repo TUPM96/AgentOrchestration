@@ -34,6 +34,34 @@ class TestAgentRegistry:
         workers = self.registry.list(group="worker")
         assert len(workers) == 1
 
+    def test_list_agents_by_workspace(self):
+        self.registry.register(
+            "agent-1",
+            "worker.processor",
+            {"workspace_id": "alpha"},
+        )
+        self.registry.register(
+            "agent-2",
+            "worker.processor",
+            {"workspace_id": "beta"},
+        )
+        agents = self.registry.list(workspace_id="alpha")
+        assert len(agents) == 1
+        assert agents[0]["name"] == "agent-1"
+
+    def test_register_normalizes_workspace_id(self):
+        agent_id = self.registry.register(
+            "agent-1",
+            "worker.processor",
+            {"workspace_id": " alpha "},
+        )
+        agent = self.registry.get(agent_id)
+        assert agent["config"]["workspace_id"] == "alpha"
+
+    def test_list_rejects_blank_workspace_id(self):
+        with pytest.raises(ValueError, match="non-empty"):
+            self.registry.list(workspace_id=" ")
+
     def test_update_status(self):
         agent_id = self.registry.register("test-agent", "worker.processor")
         assert self.registry.update_status(agent_id, AgentStatus.RUNNING)
