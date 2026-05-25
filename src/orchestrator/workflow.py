@@ -1,8 +1,11 @@
 """Workflow Manager — Defines and executes multi-step agent workflows."""
 
+import logging
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 
 class StepStatus(Enum):
@@ -14,7 +17,13 @@ class StepStatus(Enum):
 
 
 class WorkflowStep:
-    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300):
+    def __init__(
+        self,
+        name: str,
+        handler: Callable,
+        retries: int = 0,
+        timeout: int = 300,
+    ):
         self.id = str(uuid4())
         self.name = name
         self.handler = handler
@@ -25,19 +34,115 @@ class WorkflowStep:
         self.error: Optional[str] = None
 
 
+class ParameterAliasError(ValueError):
+    """Raised when workflow input aliases would create an unsafe binding."""
+
+
+class WorkflowParameter:
+    def __init__(
+        self,
+        name: str,
+        aliases: Optional[Iterable[str]] = None,
+        required: bool = False,
+    ):
+        self.name = self._normalize_alias(name)
+        self.aliases = [
+            self._normalize_alias(alias)
+            for alias in (aliases or [])
+        ]
+        self.required = required
+
+    @staticmethod
+    def _normalize_alias(alias: str) -> str:
+        if not isinstance(alias, str):
+            raise ParameterAliasError(
+                "Workflow parameter aliases must be strings",
+            )
+        alias = alias.strip().lower()
+        if not alias:
+            raise ParameterAliasError(
+                "Workflow parameter aliases must be non-empty",
+            )
+        return alias
+
+    @property
+    def binding_keys(self) -> List[str]:
+        return [self.name] + self.aliases
+
+
 class Workflow:
-    def __init__(self, name: str, description: str = ""):
+    def __init__(
+        self,
+        name: str,
+        description: str = "",
+        parameters: Optional[Iterable[WorkflowParameter]] = None,
+    ):
         self.id = str(uuid4())
         self.name = name
         self.description = description
         self.steps: List[WorkflowStep] = []
         self._step_map: Dict[str, WorkflowStep] = {}
+        self.parameters: List[WorkflowParameter] = []
+        self._parameter_aliases: Dict[str, str] = {}
+        self.audit_records: List[Dict[str, str]] = []
         self.status = StepStatus.PENDING
+        for parameter in parameters or []:
+            self.add_parameter(parameter)
 
     def add_step(self, step: WorkflowStep) -> "Workflow":
         self.steps.append(step)
         self._step_map[step.id] = step
         return self
+
+    def add_parameter(self, parameter: WorkflowParameter) -> "Workflow":
+        binding_keys = parameter.binding_keys
+        conflicts = [
+            alias
+            for alias in binding_keys
+            if alias in self._parameter_aliases
+        ]
+        has_duplicate_keys = len(binding_keys) != len(set(binding_keys))
+        if conflicts or has_duplicate_keys:
+            self._record_alias_rejection()
+            raise ParameterAliasError(
+                "Duplicate workflow parameter alias rejected",
+            )
+
+        for alias in binding_keys:
+            self._parameter_aliases[alias] = parameter.name
+        self.parameters.append(parameter)
+        return self
+
+    def _record_alias_rejection(self) -> None:
+        record = {
+            "event": "workflow.parameter_alias.rejected",
+            "reason": "duplicate_alias",
+            "workflow_id": self.id,
+            "status": self.status.value,
+        }
+        self.audit_records.append(record)
+        logger.warning(
+            "Rejected duplicate workflow parameter alias for workflow %s",
+            self.id,
+        )
+
+    def resolve_input_alias(self, alias: str) -> Optional[str]:
+        normalized = WorkflowParameter._normalize_alias(alias)
+        return self._parameter_aliases.get(normalized)
+
+    def bind_inputs(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+        bound_inputs: Dict[str, Any] = {}
+        for alias, value in inputs.items():
+            parameter_name = self.resolve_input_alias(alias)
+            if parameter_name is None:
+                parameter_name = WorkflowParameter._normalize_alias(alias)
+            if parameter_name in bound_inputs:
+                self._record_alias_rejection()
+                raise ParameterAliasError(
+                    "Duplicate workflow parameter alias rejected",
+                )
+            bound_inputs[parameter_name] = value
+        return bound_inputs
 
     def get_step(self, step_id: str) -> Optional[WorkflowStep]:
         return self._step_map.get(step_id)
@@ -47,8 +152,13 @@ class WorkflowManager:
     def __init__(self):
         self._workflows: Dict[str, Workflow] = {}
 
-    def create_workflow(self, name: str, description: str = "") -> Workflow:
-        workflow = Workflow(name, description)
+    def create_workflow(
+        self,
+        name: str,
+        description: str = "",
+        parameters: Optional[Iterable[WorkflowParameter]] = None,
+    ) -> Workflow:
+        workflow = Workflow(name, description, parameters=parameters)
         self._workflows[workflow.id] = workflow
         return workflow
 
