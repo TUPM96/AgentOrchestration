@@ -1,32 +1,77 @@
 """Agent Sandbox — Isolated execution environment for agents."""
 
-import os
 import tempfile
-import resource
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 
 class ResourceLimits:
-    def __init__(self, cpu_time: int = 60, memory_mb: int = 512, disk_mb: int = 100):
+    def __init__(
+        self,
+        cpu_time: int = 60,
+        memory_mb: int = 512,
+        disk_mb: int = 100,
+    ):
         self.cpu_time = cpu_time
         self.memory_mb = memory_mb
         self.disk_mb = disk_mb
 
 
+def apply_child_resource_limits(limits: ResourceLimits) -> None:
+    if resource is None:
+        return
+
+    try:
+        resource.setrlimit(
+            resource.RLIMIT_CPU,
+            (limits.cpu_time, limits.cpu_time),
+        )
+        mem_bytes = limits.memory_mb * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+    except (ValueError, getattr(resource, "error", OSError)):
+        pass
+
+
+def build_resource_limit_preexec(
+    limits: Optional[ResourceLimits],
+) -> Optional[Callable[[], None]]:
+    if limits is None or resource is None:
+        return None
+
+    def _apply_limits() -> None:
+        apply_child_resource_limits(limits)
+
+    return _apply_limits
+
+
 class AgentSandbox:
     def __init__(self, base_path: Optional[str] = None):
-        self.base_path = Path(base_path or tempfile.mkdtemp(prefix="ao_sandbox_"))
+        self.base_path = Path(
+            base_path or tempfile.mkdtemp(prefix="ao_sandbox_"),
+        )
         self._sandboxes: Dict[str, Path] = {}
+        self._limits: Dict[str, ResourceLimits] = {}
 
-    def create(self, agent_id: str, limits: Optional[ResourceLimits] = None) -> Path:
+    def create(
+        self,
+        agent_id: str,
+        limits: Optional[ResourceLimits] = None,
+    ) -> Path:
         sandbox_path = self.base_path / agent_id
         sandbox_path.mkdir(parents=True, exist_ok=True)
         self._sandboxes[agent_id] = sandbox_path
+        if limits is not None:
+            self.apply_limits(agent_id, limits)
         return sandbox_path
 
     def destroy(self, agent_id: str) -> bool:
         sandbox = self._sandboxes.pop(agent_id, None)
+        self._limits.pop(agent_id, None)
         if sandbox and sandbox.exists():
             import shutil
             shutil.rmtree(sandbox, ignore_errors=True)
@@ -37,12 +82,13 @@ class AgentSandbox:
         return self._sandboxes.get(agent_id)
 
     def apply_limits(self, agent_id: str, limits: ResourceLimits) -> None:
-        try:
-            resource.setrlimit(resource.RLIMIT_CPU, (limits.cpu_time, limits.cpu_time))
-            mem_bytes = limits.memory_mb * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
-        except (ValueError, resource.error) as e:
-            pass
+        self._limits[agent_id] = limits
+
+    def get_limits(self, agent_id: str) -> Optional[ResourceLimits]:
+        return self._limits.get(agent_id)
+
+    def build_preexec_fn(self, agent_id: str) -> Optional[Callable[[], None]]:
+        return build_resource_limit_preexec(self._limits.get(agent_id))
 
     def cleanup_all(self) -> None:
         for agent_id in list(self._sandboxes.keys()):

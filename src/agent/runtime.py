@@ -7,6 +7,8 @@ import logging
 from enum import Enum
 from typing import Dict, Optional
 
+from .sandbox import ResourceLimits, build_resource_limit_preexec
+
 logger = logging.getLogger(__name__)
 
 
@@ -23,8 +25,15 @@ class AgentRuntime:
         self._processes: Dict[str, subprocess.Popen] = {}
         self._states: Dict[str, RuntimeState] = {}
 
-    def start(self, agent_id: str, command: list, env: Optional[Dict] = None) -> bool:
-        if agent_id in self._processes and self._processes[agent_id].poll() is None:
+    def start(
+        self,
+        agent_id: str,
+        command: list,
+        env: Optional[Dict] = None,
+        limits: Optional[ResourceLimits] = None,
+    ) -> bool:
+        existing_process = self._processes.get(agent_id)
+        if existing_process and existing_process.poll() is None:
             logger.warning(f"Agent {agent_id} is already running")
             return False
 
@@ -35,12 +44,16 @@ class AgentRuntime:
         process_env["AO_AGENT_ID"] = agent_id
 
         try:
-            proc = subprocess.Popen(
-                command,
-                env=process_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
+            popen_kwargs = {
+                "env": process_env,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+            }
+            preexec_fn = build_resource_limit_preexec(limits)
+            if preexec_fn is not None:
+                popen_kwargs["preexec_fn"] = preexec_fn
+
+            proc = subprocess.Popen(command, **popen_kwargs)
             self._processes[agent_id] = proc
             self._states[agent_id] = RuntimeState.RUNNING
             logger.info(f"Agent {agent_id} started (PID: {proc.pid})")
