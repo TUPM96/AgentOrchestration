@@ -1,4 +1,3 @@
-import pytest
 from src.agent.registry import AgentRegistry, AgentStatus
 
 
@@ -33,6 +32,87 @@ class TestAgentRegistry:
         self.registry.register("agent-2", "monitor.watcher")
         workers = self.registry.list(group="worker")
         assert len(workers) == 1
+
+    def test_capability_discovery_filters_disabled_after_cache_hit(self):
+        active_agent_id = self.registry.register(
+            "agent-1",
+            "worker.processor",
+        )
+        disabled_agent_id = self.registry.register(
+            "agent-2",
+            "worker.analyzer",
+        )
+
+        cached_workers = self.registry.list(group="worker")
+        assert {agent["id"] for agent in cached_workers} == {
+            active_agent_id,
+            disabled_agent_id,
+        }
+
+        assert self.registry.update_status(
+            disabled_agent_id,
+            AgentStatus.DISABLED,
+        )
+
+        workers = self.registry.list(group="worker")
+        assert [agent["id"] for agent in workers] == [active_agent_id]
+
+        disabled_workers = self.registry.list(
+            status=AgentStatus.DISABLED,
+            group="worker",
+        )
+        assert [agent["id"] for agent in disabled_workers] == [
+            disabled_agent_id,
+        ]
+
+        all_workers = self.registry.list(
+            group="worker",
+            include_disabled=True,
+        )
+        assert {agent["id"] for agent in all_workers} == {
+            active_agent_id,
+            disabled_agent_id,
+        }
+
+        audit_events = [
+            record["event"]
+            for record in self.registry.audit_records()
+        ]
+        assert "registry.list_cache_invalidated" in audit_events
+        assert (
+            "registry.capability_discovery.filtered_disabled"
+            in audit_events
+        )
+
+    def test_list_returns_snapshots_that_preserve_registry_state(self):
+        agent_id = self.registry.register("test-agent", "worker.processor")
+        cached_agents = self.registry.list(group="worker")
+        cached_agents[0]["status"] = AgentStatus.DISABLED.value
+
+        fresh_agents = self.registry.list(group="worker")
+
+        assert [agent["id"] for agent in fresh_agents] == [agent_id]
+        assert fresh_agents[0]["status"] == AgentStatus.PENDING.value
+
+    def test_resolve_skips_disabled_agents(self):
+        agent_id = self.registry.register("test-agent", "worker.processor")
+
+        assert self.registry.resolve(agent_id) is not None
+        assert self.registry.update_status(agent_id, AgentStatus.DISABLED)
+        assert self.registry.resolve(agent_id) is None
+
+    def test_disabled_agent_cannot_be_restarted(self):
+        agent_id = self.registry.register("test-agent", "worker.processor")
+        assert self.registry.update_status(agent_id, AgentStatus.DISABLED)
+
+        assert not self.registry.update_status(agent_id, AgentStatus.RUNNING)
+        agent = self.registry.get(agent_id)
+        assert agent["status"] == AgentStatus.DISABLED.value
+        audit_events = [
+            record["event"]
+            for record in self.registry.audit_records()
+        ]
+        assert "registry.lifecycle_transition.rejected" in audit_events
 
     def test_update_status(self):
         agent_id = self.registry.register("test-agent", "worker.processor")

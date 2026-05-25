@@ -1,10 +1,14 @@
-"""Agent Registry — Manages agent lifecycle and metadata."""
+"""Agent Registry ? Manages agent lifecycle and metadata."""
 
+import copy
 import json
+import logging
 import time
 import uuid
 from enum import Enum
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 class AgentStatus(Enum):
@@ -14,15 +18,45 @@ class AgentStatus(Enum):
     STOPPED = "stopped"
     FAILED = "failed"
     TERMINATED = "terminated"
+    DISABLED = "disabled"
 
 
 class AgentRegistry:
+    _DISCOVERY_DISABLED_STATUSES = {AgentStatus.DISABLED.value}
+
     def __init__(self, storage_backend: str = "memory"):
         self.storage_backend = storage_backend
         self._agents: Dict[str, Dict[str, Any]] = {}
         self._index: Dict[str, List[str]] = {}
+        self._list_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._audit_records: List[Dict[str, Any]] = []
 
-    def register(self, name: str, agent_type: str, config: Optional[Dict] = None) -> str:
+    def _record_audit(self, event: str, **details: Any) -> None:
+        record = {
+            "event": event,
+            "timestamp": time.time(),
+            "details": details,
+        }
+        self._audit_records.append(record)
+        logger.info("%s: %s", event, json.dumps(details, sort_keys=True))
+
+    def _invalidate_list_cache(self, reason: str) -> None:
+        if self._list_cache:
+            self._list_cache.clear()
+            self._record_audit(
+                "registry.list_cache_invalidated",
+                reason=reason,
+            )
+
+    def audit_records(self) -> List[Dict[str, Any]]:
+        return list(self._audit_records)
+
+    def register(
+        self,
+        name: str,
+        agent_type: str,
+        config: Optional[Dict] = None,
+    ) -> str:
         agent_id = str(uuid.uuid4())
         timestamp = time.time()
         self._agents[agent_id] = {
@@ -40,25 +74,85 @@ class AgentRegistry:
         if group not in self._index:
             self._index[group] = []
         self._index[group].append(agent_id)
+        self._invalidate_list_cache("agent_registered")
         return agent_id
 
     def get(self, agent_id: str) -> Optional[Dict[str, Any]]:
         return self._agents.get(agent_id)
 
-    def list(self, status: Optional[AgentStatus] = None, group: Optional[str] = None) -> List[Dict[str, Any]]:
-        agents = self._agents.values()
+    def resolve(self, agent_id: str) -> Optional[Dict[str, Any]]:
+        agent = self.get(agent_id)
+        if not agent or self._is_disabled_for_discovery(agent):
+            return None
+        return copy.deepcopy(agent)
+
+    def list(
+        self,
+        status: Optional[AgentStatus] = None,
+        group: Optional[str] = None,
+        include_disabled: bool = False,
+    ) -> List[Dict[str, Any]]:
+        cache_key = json.dumps(
+            {
+                "status": status.value if status else None,
+                "group": group,
+                "include_disabled": include_disabled,
+            },
+            sort_keys=True,
+        )
+        if cache_key in self._list_cache:
+            return self._snapshot_agents(self._list_cache[cache_key])
+
+        agents = list(self._agents.values())
         if status:
             agents = [a for a in agents if a["status"] == status.value]
         if group:
             agent_ids = self._index.get(group, [])
             agents = [a for a in agents if a["id"] in agent_ids]
-        return list(agents)
+        if not status and not include_disabled:
+            before_count = len(agents)
+            agents = [
+                a for a in agents
+                if not self._is_disabled_for_discovery(a)
+            ]
+            hidden_count = before_count - len(agents)
+            if hidden_count:
+                self._record_audit(
+                    "registry.capability_discovery.filtered_disabled",
+                    hidden_count=hidden_count,
+                    group=group,
+                )
+
+        self._list_cache[cache_key] = self._snapshot_agents(agents)
+        return self._snapshot_agents(agents)
 
     def update_status(self, agent_id: str, status: AgentStatus) -> bool:
         if agent_id not in self._agents:
             return False
+        previous_status = self._agents[agent_id]["status"]
+        if (
+            previous_status in self._DISCOVERY_DISABLED_STATUSES
+            and status.value != previous_status
+        ):
+            self._record_audit(
+                "registry.lifecycle_transition.rejected",
+                from_status=previous_status,
+                to_status=status.value,
+                reason="disabled_entry_transition_blocked",
+            )
+            return False
+
         self._agents[agent_id]["status"] = status.value
         self._agents[agent_id]["updated_at"] = time.time()
+        if previous_status != status.value:
+            self._invalidate_list_cache("agent_status_changed")
+            if status.value in self._DISCOVERY_DISABLED_STATUSES:
+                self._record_audit(
+                    "registry.lifecycle_transition.accepted",
+                    from_status=previous_status,
+                    to_status=status.value,
+                    reason="entry_removed_from_capability_discovery",
+                )
         return True
 
     def delete(self, agent_id: str) -> bool:
@@ -68,10 +162,20 @@ class AgentRegistry:
         group = agent["type"].split(".")[0]
         if group in self._index and agent_id in self._index[group]:
             self._index[group].remove(agent_id)
+        self._invalidate_list_cache("agent_deleted")
         return True
 
     def count(self) -> int:
         return len(self._agents)
+
+    def _is_disabled_for_discovery(self, agent: Dict[str, Any]) -> bool:
+        return agent.get("status") in self._DISCOVERY_DISABLED_STATUSES
+
+    def _snapshot_agents(
+        self,
+        agents: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        return copy.deepcopy(agents)
 
 # 2019-01-29T11:24:49 update
 
