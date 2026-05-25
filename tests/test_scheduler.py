@@ -1,4 +1,3 @@
-import pytest
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -35,6 +34,66 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_reclaim_expired_reserved_job_rejects_stale_ack(self):
+        now = [1000.0]
+        scheduler = TaskScheduler(
+            reservation_ttl=5.0,
+            time_fn=lambda: now[0],
+        )
+        task_id = scheduler.enqueue({"type": "test"}, priority=3)
+
+        import asyncio
+        first_claim = asyncio.run(
+            scheduler.dequeue(worker_id="worker-1"),
+        )
+        first_reservation_id = first_claim["reservation_id"]
+
+        now[0] = 1004.0
+        assert scheduler.reclaim_expired_reservations() == 0
+
+        now[0] = 1006.0
+        assert scheduler.reclaim_expired_reservations() == 1
+
+        second_claim = asyncio.run(
+            scheduler.dequeue(worker_id="worker-2"),
+        )
+        assert second_claim["id"] == task_id
+        assert second_claim["worker_id"] == "worker-2"
+
+        assert not scheduler.complete(
+            task_id,
+            reservation_id=first_reservation_id,
+        )
+        assert scheduler.complete(
+            task_id,
+            reservation_id=second_claim["reservation_id"],
+        )
+
+        audit_events = [
+            record["event"]
+            for record in scheduler.audit_records()
+        ]
+        assert "scheduler.reservations_reclaimed" in audit_events
+        assert "scheduler.reservation_ack_rejected" in audit_events
+
+    def test_worker_disconnect_reclaim_is_idempotent(self):
+        scheduler = TaskScheduler()
+        task_id = scheduler.enqueue({"type": "test"})
+
+        import asyncio
+        claim = asyncio.run(scheduler.dequeue(worker_id="worker-1"))
+        assert claim["id"] == task_id
+
+        assert scheduler.reclaim_worker_jobs("worker-1") == 1
+        assert scheduler.reclaim_worker_jobs("worker-1") == 0
+
+        reclaimed = asyncio.run(scheduler.dequeue(worker_id="worker-2"))
+        assert reclaimed["id"] == task_id
+        assert scheduler.complete(
+            task_id,
+            reservation_id=reclaimed["reservation_id"],
+        )
 
 # 2019-01-09T19:07:03 update
 

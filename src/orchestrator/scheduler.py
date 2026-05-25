@@ -1,10 +1,12 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
 import heapq
+import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 
 class PriorityQueue:
@@ -31,55 +33,217 @@ class PriorityQueue:
 
 
 class TaskScheduler:
-    def __init__(self):
+    def __init__(
+        self,
+        reservation_ttl: float = 30.0,
+        time_fn: Callable[[], float] = time.time,
+    ):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict[str, Any]] = {}
         self._in_flight: Dict[str, Dict] = {}
+        self._audit_records: List[Dict[str, Any]] = []
         self._max_retries = 3
+        self._reservation_ttl = reservation_ttl
+        self._time_fn = time_fn
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
-        task_id = str(uuid4())
-        task["id"] = task_id
-        task["enqueued_at"] = time.time()
-        task["retries"] = 0
+    def _record_audit(self, event: str, **details: Any) -> None:
+        record = {
+            "event": event,
+            "timestamp": self._time_fn(),
+            "details": details,
+        }
+        self._audit_records.append(record)
+        logger.info("%s: %s", event, details)
 
+    def audit_records(self) -> List[Dict[str, Any]]:
+        return list(self._audit_records)
+
+    def _push_task(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> None:
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
+        task["queue"] = queue
+        task["priority"] = priority
         self._queues[queue].push(task, priority)
-        return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        task["enqueued_at"] = self._time_fn()
+        task["retries"] = 0
+
+        self._push_task(task, queue, priority)
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
-        now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
+        task_id = str(uuid4())
+        task["id"] = task_id
+        self._scheduled[task_id] = {
+            "task": task,
+            "due_at": self._time_fn() + delay,
+            "queue": queue,
+            "priority": priority,
+        }
+        return task_id
+
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+        worker_id: Optional[str] = None,
+    ) -> Optional[Dict]:
+        now = self._time_fn()
+        self.reclaim_expired_reservations(now=now)
+        expired = [
+            tid for tid, entry in self._scheduled.items()
+            if entry["due_at"] <= now
+        ]
         for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+            entry = self._scheduled.pop(tid)
+            self._push_task(
+                entry["task"],
+                entry["queue"],
+                entry["priority"],
+            )
 
         if queue in self._queues and len(self._queues[queue]) > 0:
             task = self._queues[queue].pop()
             if task:
-                self._in_flight[task["id"]] = task
+                reservation_id = str(uuid4())
+                task["reservation_id"] = reservation_id
+                task["reserved_at"] = now
+                task["lease_expires_at"] = now + self._reservation_ttl
+                task["worker_id"] = worker_id
+                self._in_flight[task["id"]] = {
+                    "task": task,
+                    "queue": queue,
+                    "priority": task.get("priority", 0),
+                    "reservation_id": reservation_id,
+                    "worker_id": worker_id,
+                    "lease_expires_at": task["lease_expires_at"],
+                }
                 return task
         return None
 
-    def complete(self, task_id: str) -> bool:
-        return self._in_flight.pop(task_id, None) is not None
+    def complete(
+        self,
+        task_id: str,
+        reservation_id: Optional[str] = None,
+    ) -> bool:
+        reservation = self._in_flight.get(task_id)
+        if not self._matches_reservation(reservation, reservation_id):
+            self._record_audit(
+                "scheduler.reservation_ack_rejected",
+                reason="stale_or_unknown_reservation",
+            )
+            return False
+        self._in_flight.pop(task_id, None)
+        return True
 
-    def fail(self, task_id: str, queue: str = "default") -> bool:
-        task = self._in_flight.pop(task_id, None)
-        if task:
+    def fail(
+        self,
+        task_id: str,
+        queue: str = "default",
+        reservation_id: Optional[str] = None,
+    ) -> bool:
+        reservation = self._in_flight.get(task_id)
+        if not self._matches_reservation(reservation, reservation_id):
+            self._record_audit(
+                "scheduler.reservation_ack_rejected",
+                reason="stale_or_unknown_reservation",
+            )
+            return False
+        reservation = self._in_flight.pop(task_id)
+        if reservation:
+            task = reservation["task"]
             task["retries"] += 1
             if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
+                self._push_task(task, queue, priority=task.get("priority", 0))
                 return True
         return False
+
+    def reclaim_worker_jobs(
+        self,
+        worker_id: str,
+        queue: Optional[str] = None,
+    ) -> int:
+        task_ids = [
+            task_id for task_id, reservation in self._in_flight.items()
+            if reservation.get("worker_id") == worker_id
+        ]
+        return self._reclaim_reservations(
+            task_ids,
+            queue=queue,
+            reason="worker_disconnected",
+        )
+
+    def reclaim_expired_reservations(
+        self,
+        now: Optional[float] = None,
+        queue: Optional[str] = None,
+    ) -> int:
+        current_time = self._time_fn() if now is None else now
+        task_ids = [
+            task_id for task_id, reservation in self._in_flight.items()
+            if reservation["lease_expires_at"] <= current_time
+        ]
+        return self._reclaim_reservations(
+            task_ids,
+            queue=queue,
+            reason="reservation_expired",
+        )
+
+    def _reclaim_reservations(
+        self,
+        task_ids: List[str],
+        queue: Optional[str],
+        reason: str,
+    ) -> int:
+        reclaimed = 0
+        for task_id in task_ids:
+            reservation = self._in_flight.pop(task_id, None)
+            if not reservation:
+                continue
+            target_queue = queue or reservation["queue"]
+            self._push_task(
+                reservation["task"],
+                target_queue,
+                reservation["priority"],
+            )
+            reclaimed += 1
+        if reclaimed:
+            self._record_audit(
+                "scheduler.reservations_reclaimed",
+                count=reclaimed,
+                reason=reason,
+            )
+        return reclaimed
+
+    def _matches_reservation(
+        self,
+        reservation: Optional[Dict],
+        reservation_id: Optional[str],
+    ) -> bool:
+        if not reservation:
+            return False
+        if reservation_id is None:
+            return True
+        return reservation["reservation_id"] == reservation_id
 
 # 2019-04-25T08:37:12 update
 
